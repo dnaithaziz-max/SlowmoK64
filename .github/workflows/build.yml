@@ -11,43 +11,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Normalize jni/ layout
-        run: |
-          mkdir -p jni
-          [ -f Android.mk ] && mv Android.mk jni/Android.mk
-          [ -f android.mk ] && mv android.mk jni/Android.mk
-          [ -f Application.mk ] && mv Application.mk jni/Application.mk
-          [ -f application.mk ] && mv application.mk jni/Application.mk
-          [ -f main.cpp ] && mv main.cpp jni/main.cpp
-
-          if [ ! -f jni/Android.mk ]; then
-            cat << 'EOF' > jni/Android.mk
-          LOCAL_PATH := $(call my-dir)
-
-          include $(CLEAR_VARS)
-          LOCAL_MODULE := KissSlowMo
-          LOCAL_SRC_FILES := main.cpp mod/logger.cpp
-          LOCAL_C_INCLUDES := $(LOCAL_PATH)
-          LOCAL_CPPFLAGS := -std=c++17 -O2 -fvisibility=hidden
-          LOCAL_LDLIBS := -llog
-          include $(BUILD_SHARED_LIBRARY)
-          EOF
-          fi
-
-          if [ ! -f jni/Application.mk ]; then
-            cat << 'EOF' > jni/Application.mk
-          APP_ABI := arm64-v8a
-          APP_PLATFORM := android-21
-          APP_STL := c++_static
-          EOF
-          fi
-
       - name: Fetch RusJJ AndroidModLoader SDK
         run: |
-          GIT_HOST="github.com"
-          REPO_OWNER="RusJJ"
-          REPO_NAME="AndroidModLoader"
-          git clone --depth 1 "https://${GIT_HOST}/${REPO_OWNER}/${REPO_NAME}.git" aml_sdk
+          git clone --depth 1 https://github.com/RusJJ/AndroidModLoader.git aml_sdk
           mkdir -p jni/mod
           cp -r aml_sdk/mod/* jni/mod/
 
@@ -56,9 +22,11 @@ jobs:
         uses: nttld/setup-ndk@v1
         with:
           ndk-version: r26d
+      - name: Add Android NDK to PATH
+        run: echo "${{ steps.setup-ndk.outputs.ndk-path }}" >> "$GITHUB_PATH"
 
       - name: Compile libKissSlowMo.so (arm64-v8a)
-        run: ${{ steps.setup-ndk.outputs.ndk-path }}/ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=jni/Android.mk NDK_APPLICATION_MK=jni/Application.mk
+        run: ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=jni/Android.mk NDK_APPLICATION_MK=jni/Application.mk
 
       - name: Upload compiled .so artifact
         uses: actions/upload-artifact@v4
