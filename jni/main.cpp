@@ -40,6 +40,8 @@ void*      (*FindPlayerPed)(int playerId)       = nullptr;
 int        (*OS_ScreenGetWidth)()               = nullptr;
 int        (*OS_ScreenGetHeight)()              = nullptr;
 RwTexture* (*RwTextureRead)(const char* name, const char* maskName) = nullptr;
+void*      (*TextureDatabaseRuntime_GetDatabase)(const char* name) = nullptr;
+RwTexture* (*TextureDatabaseRuntime_GetTexture)(void* self, const char* name) = nullptr;
 void       (*CSprite2d_Draw)(CSprite2d* self, const CRect& rect, const CRGBA& color) = nullptr;
 void       (*CSprite2d_DrawFloats)(CSprite2d* self, float x1, float y1, float x2, float y2, const CRGBA& color) = nullptr;
 void       (*CSprite2d_DrawRect)(const CRect& rect, const CRGBA& color) = nullptr;
@@ -53,9 +55,9 @@ bool       g_bFallbackTried  = false;
 bool       g_bSlowMo         = false;
 bool       g_bDrawnThisFrame = false;
 int        g_nButtonFingerId = -1;
-FILE*      g_DebugLog = nullptr;
+FILE*      g_DebugLogs[2] = { nullptr, nullptr };
 std::mutex g_DebugLogMutex;
-std::atomic<bool> g_bSetupAttempted { false };
+std::atomic<bool> g_bInitialized{false};
 
 inline std::string JoinPath(const char* directory, const char* filename);
 
@@ -67,39 +69,38 @@ void DebugLog(const char* format, ...) {
     va_end(args);
 
     std::lock_guard<std::mutex> lock(g_DebugLogMutex);
-    if (g_DebugLog) {
-        std::fprintf(g_DebugLog, "%s\n", message);
-        std::fflush(g_DebugLog);
-    } else if (logger) {
+    bool wroteLog = false;
+    for (FILE* log : g_DebugLogs) {
+        if (!log) continue;
+        std::fprintf(log, "%s\n", message);
+        std::fflush(log);
+        wroteLog = true;
+    }
+    if (!wroteLog && logger) {
         logger->Info("%s", message);
     }
 }
 
 void OpenDebugLog() {
-    constexpr const char* kExternalLogPath =
-        "/storage/emulated/0/Android/data/com.rockstargames.gtasa_unprotected/data/KissSlowMo.log";
-    std::string fallbackPath;
-    const char* openedPath = nullptr;
+    constexpr const char* kExternalLogPath = "/sdcard/KissSlowMo.log";
+    std::string dataLogPath;
+    bool externalOpened;
+    bool dataPathOpened;
     {
         std::lock_guard<std::mutex> lock(g_DebugLogMutex);
-        if (g_DebugLog) return;
-        g_DebugLog = std::fopen(kExternalLogPath, "a");
-        if (g_DebugLog) {
-            openedPath = kExternalLogPath;
-        } else {
-            const char* dataPath = aml ? aml->GetDataPath() : nullptr;
-            if (dataPath && dataPath[0]) {
-                fallbackPath = JoinPath(dataPath, "KissSlowMo.log");
-                g_DebugLog = std::fopen(fallbackPath.c_str(), "a");
-                if (g_DebugLog) openedPath = fallbackPath.c_str();
-            }
+        if (!g_DebugLogs[0]) g_DebugLogs[0] = std::fopen(kExternalLogPath, "a");
+        const char* amlDataPath = aml ? aml->GetDataPath() : nullptr;
+        if (amlDataPath && amlDataPath[0]) {
+            dataLogPath = std::string(amlDataPath) + "/KissSlowMo.log";
+            if (dataLogPath != kExternalLogPath && !g_DebugLogs[1])
+                g_DebugLogs[1] = std::fopen(dataLogPath.c_str(), "a");
         }
+        externalOpened = g_DebugLogs[0] != nullptr;
+        dataPathOpened = g_DebugLogs[1] != nullptr;
     }
-    if (openedPath) {
-        DebugLog("KissSlowMo startup; logging to %s", openedPath);
-    } else {
-        DebugLog("KissSlowMo startup; unable to open external or AML data log path");
-    }
+    DebugLog("KissSlowMo startup; log paths: %s and %s",
+             externalOpened ? kExternalLogPath : "external unavailable",
+             dataPathOpened ? dataLogPath.c_str() : "AML data path unavailable");
 }
 
 void LogResolvedSymbol(const char* name, uintptr_t address) {
@@ -303,12 +304,13 @@ DECL_HOOKv(AND_TouchEvent, int action, int fingerId, int x, int y) {
 
 ON_MOD_PRELOAD() { logger->SetTag("KissSlowMo"); }
 
-void InitializeModHooks() {
-    if (g_bSetupAttempted.load()) {
+void InitPluginOnce() {
+    OpenDebugLog();
+    DebugLog("InitPluginOnce invoked");
+    if (g_bInitialized.load()) {
         DebugLog("mod hook setup already attempted; skipping duplicate entry");
         return;
     }
-    OpenDebugLog();
     if (!aml) {
         DebugLog("AML interface not available yet; waiting for another setup attempt");
         return;
@@ -320,12 +322,12 @@ void InitializeModHooks() {
         return;
     }
     bool expected = false;
-    if (!g_bSetupAttempted.compare_exchange_strong(expected, true)) {
+    if (!g_bInitialized.compare_exchange_strong(expected, true)) {
         DebugLog("another entry point already started mod hook setup");
         return;
     }
 
-    DebugLog("mod hook setup started; package-specific NEEDGAME gating is disabled");
+    DebugLog("mod hook setup started; package-specific game gating is disabled");
     uintptr_t symTimeScale      = aml->GetSym(hGTASA, "_ZN6CTimer12ms_fTimeScaleE");
     uintptr_t symUserPause      = aml->GetSym(hGTASA, "_ZN6CTimer11m_UserPauseE");
     uintptr_t symCodePause      = aml->GetSym(hGTASA, "_ZN6CTimer11m_CodePauseE");
@@ -333,6 +335,8 @@ void InitializeModHooks() {
     uintptr_t symScreenWidth    = aml->GetSym(hGTASA, "_Z17OS_ScreenGetWidthv");
     uintptr_t symScreenHeight   = aml->GetSym(hGTASA, "_Z18OS_ScreenGetHeightv");
     uintptr_t symTextureRead    = aml->GetSym(hGTASA, "_Z13RwTextureReadPKcS0_");
+    uintptr_t symGetDatabase   = aml->GetSym(hGTASA, "_ZN22TextureDatabaseRuntime11GetDatabaseEPKc");
+    uintptr_t symTexGet        = aml->GetSym(hGTASA, "_ZN22TextureDatabaseRuntime10GetTextureEPKc");
     uintptr_t symSpriteDraw     = aml->GetSym(hGTASA, "_ZN9CSprite2d4DrawERK5CRectRK5CRGBA");
     uintptr_t symSpriteDrawFlt  = aml->GetSym(hGTASA, "_ZN9CSprite2d4DrawEffffRK5CRGBA");
     uintptr_t symSpriteDrawRect = aml->GetSym(hGTASA, "_ZN9CSprite2d8DrawRectERK5CRectRK5CRGBA");
@@ -343,6 +347,8 @@ void InitializeModHooks() {
     LogResolvedSymbol("OS_ScreenGetWidth", symScreenWidth);
     LogResolvedSymbol("OS_ScreenGetHeight", symScreenHeight);
     LogResolvedSymbol("RwTextureRead", symTextureRead);
+    LogResolvedSymbol("TextureDatabaseRuntime::GetDatabase", symGetDatabase);
+    LogResolvedSymbol("TextureDatabaseRuntime::GetTexture", symTexGet);
     LogResolvedSymbol("CSprite2d::Draw", symSpriteDraw);
     LogResolvedSymbol("CSprite2d::DrawFloats", symSpriteDrawFlt);
     LogResolvedSymbol("CSprite2d::DrawRect", symSpriteDrawRect);
@@ -353,6 +359,10 @@ void InitializeModHooks() {
     OS_ScreenGetWidth    = reinterpret_cast<int(*)()>(symScreenWidth);
     OS_ScreenGetHeight   = reinterpret_cast<int(*)()>(symScreenHeight);
     RwTextureRead        = reinterpret_cast<RwTexture*(*)(const char*, const char*)>(symTextureRead);
+    TextureDatabaseRuntime_GetDatabase =
+        reinterpret_cast<void*(*)(const char*)>(symGetDatabase);
+    TextureDatabaseRuntime_GetTexture =
+        reinterpret_cast<RwTexture*(*)(void*, const char*)>(symTexGet);
     CSprite2d_Draw       = reinterpret_cast<void(*)(CSprite2d*, const CRect&, const CRGBA&)>(symSpriteDraw);
     CSprite2d_DrawFloats = reinterpret_cast<void(*)(CSprite2d*, float, float, float, float, const CRGBA&)>(symSpriteDrawFlt);
     CSprite2d_DrawRect   = reinterpret_cast<void(*)(const CRect&, const CRGBA&)>(symSpriteDrawRect);
@@ -369,13 +379,11 @@ void InitializeModHooks() {
     RwRasterUnlock  = reinterpret_cast<RwRasterUnlockFn>(symRasterUnlock);
     RwTextureCreate = reinterpret_cast<RwTextureCreateFn>(symTextureCreate);
 
-    uintptr_t symTexGet      = aml->GetSym(hGTASA, "_ZN22TextureDatabaseRuntime10GetTextureEPKc");
     uintptr_t symUpdate      = aml->GetSym(hGTASA, "_ZN15CTouchInterface6UpdateEv");
     uintptr_t symDrawAllBool = aml->GetSym(hGTASA, "_ZN15CTouchInterface7DrawAllEb");
     uintptr_t symDrawAllVoid = aml->GetSym(hGTASA, "_ZN15CTouchInterface7DrawAllEv");
     uintptr_t symTouch       = aml->GetSym(hGTASA, "_Z14AND_TouchEventiiii");
     uintptr_t symHudDraw     = aml->GetSym(hGTASA, "_ZN4CHud4DrawEv");
-    LogResolvedSymbol("TextureDatabaseRuntime::GetTexture", symTexGet);
     LogResolvedSymbol("CTouchInterface::Update", symUpdate);
     LogResolvedSymbol("CTouchInterface::DrawAll(bool)", symDrawAllBool);
     LogResolvedSymbol("CTouchInterface::DrawAll()", symDrawAllVoid);
@@ -388,6 +396,14 @@ void InitializeModHooks() {
         return;
     }
     g_KissSprite.m_pTexture = LoadCustomPngTexture();
+    if (!g_KissSprite.m_pTexture && TextureDatabaseRuntime_GetDatabase &&
+        TextureDatabaseRuntime_GetTexture) {
+        void* mobileDatabase = TextureDatabaseRuntime_GetDatabase("mobile");
+        DebugLog("TextureDatabaseRuntime::GetDatabase(\"mobile\") = %p", mobileDatabase);
+        if (mobileDatabase)
+            g_KissSprite.m_pTexture =
+                TextureDatabaseRuntime_GetTexture(mobileDatabase, "kiss");
+    }
     if (!g_KissSprite.m_pTexture && RwTextureRead) {
         g_bFallbackTried = true;
         g_KissSprite.m_pTexture = RwTextureRead("kiss", nullptr);
@@ -435,25 +451,24 @@ void InitializeModHooks() {
 }
 
 ON_MOD_LOAD() {
-    InitializeModHooks();
+    InitPluginOnce();
 }
 
 void* AmlFallbackThread(void*) {
     OpenDebugLog();
     DebugLog("constructor fallback thread started");
-    bool foundGameLibrary = false;
-    while (!g_bSetupAttempted.load()) {
-        void* gameLibrary = dlopen("libGTASA.so", RTLD_NOW | RTLD_NOLOAD);
+    for (int attempt = 0; attempt < 25 && !g_bInitialized.load(); ++attempt) {
+        void* gameLibrary = dlopen("libGTASA.so", RTLD_NOLOAD | RTLD_NOW);
         if (gameLibrary) {
-            if (!foundGameLibrary) {
-                DebugLog("constructor fallback found libGTASA.so");
-                foundGameLibrary = true;
-            }
-            if (aml) InitializeModHooks();
+            DebugLog("constructor fallback found libGTASA.so on attempt %d", attempt + 1);
             dlclose(gameLibrary);
+            if (!g_bInitialized.load() && aml) InitPluginOnce();
+            if (g_bInitialized.load()) break;
         }
-        if (!g_bSetupAttempted.load()) sleep(1);
+        if (!g_bInitialized.load()) usleep(200000);
     }
+    if (!g_bInitialized.load())
+        DebugLog("constructor fallback finished without initializing the plugin");
     DebugLog("constructor fallback thread exiting");
     return nullptr;
 }

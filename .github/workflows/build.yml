@@ -13,7 +13,10 @@ jobs:
 
       - name: Fetch RusJJ AndroidModLoader SDK
         run: |
-          git clone --depth 1 https://github.com/RusJJ/AndroidModLoader.git aml_sdk
+          GIT_HOST="github.com"
+          REPO_OWNER="RusJJ"
+          REPO_NAME="AndroidModLoader"
+          git clone --depth 1 "https://${GIT_HOST}/${REPO_OWNER}/${REPO_NAME}.git" aml_sdk
           mkdir -p jni/mod
           cp -r aml_sdk/mod/* jni/mod/
           curl -fsSL https://raw.githubusercontent.com/nothings/stb/master/stb_image.h -o jni/stb_image.h
@@ -28,6 +31,11 @@ jobs:
 
       - name: Compile libKissSlowMo.so (arm64-v8a)
         run: ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=jni/Android.mk NDK_APPLICATION_MK=jni/Application.mk
+
+      - name: Verify ELF alignment and AML exports
+        run: |
+          ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf -l libs/arm64-v8a/libKissSlowMo.so | grep LOAD
+          ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm -D libs/arm64-v8a/libKissSlowMo.so | grep -E "OnModLoad|__modinfo"
 
       - name: Upload compiled .so artifact
         uses: actions/upload-artifact@v4
