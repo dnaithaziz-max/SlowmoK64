@@ -1,8 +1,12 @@
 #include <mod/amlmod.h>
 #include <mod/logger.h>
+#define STB_IMAGE_IMPLEMENTATION
+#include "stb_image.h"
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <string>
 #include <strings.h>
 
 MYMOD(net.custom.kissslowmo, KissSlowMo, 1.0, Custom)
@@ -14,8 +18,14 @@ constexpr float kSlowMoScale   = 0.35f;
 
 struct CRect { float left, bottom, right, top; };
 struct CRGBA { uint8_t r, g, b, a; };
+struct RwRaster;
 struct RwTexture;
 struct CSprite2d { RwTexture* m_pTexture; };
+
+using RwRasterCreateFn = RwRaster* (*)(int, int, int, int);
+using RwRasterLockFn = uint8_t* (*)(RwRaster*, uint8_t, int);
+using RwRasterUnlockFn = void (*)(RwRaster*);
+using RwTextureCreateFn = RwTexture* (*)(RwRaster*);
 
 float*     pfTimeScale   = nullptr;
 bool*      pbUserPause   = nullptr;
@@ -27,11 +37,82 @@ RwTexture* (*RwTextureRead)(const char* name, const char* maskName) = nullptr;
 void       (*CSprite2d_Draw)(CSprite2d* self, const CRect& rect, const CRGBA& color) = nullptr;
 void       (*CSprite2d_DrawFloats)(CSprite2d* self, float x1, float y1, float x2, float y2, const CRGBA& color) = nullptr;
 void       (*CSprite2d_DrawRect)(const CRect& rect, const CRGBA& color) = nullptr;
+RwRasterCreateFn  RwRasterCreate  = nullptr;
+RwRasterLockFn    RwRasterLock    = nullptr;
+RwRasterUnlockFn  RwRasterUnlock = nullptr;
+RwTextureCreateFn RwTextureCreate = nullptr;
 
 CSprite2d  g_KissSprite      { nullptr };
 bool       g_bFallbackTried  = false;
 bool       g_bSlowMo         = false;
+bool       g_bDrawnThisFrame = false;
 int        g_nButtonFingerId = -1;
+
+inline std::string JoinPath(const char* directory, const char* filename) {
+    if (!directory || !directory[0]) return filename;
+    std::string path(directory);
+    if (path.back() != '/') path += '/';
+    path += filename;
+    return path;
+}
+
+RwTexture* LoadPngAtPath(const std::string& path) {
+    if (!RwRasterCreate || !RwRasterLock || !RwRasterUnlock || !RwTextureCreate)
+        return nullptr;
+
+    int width = 0;
+    int height = 0;
+    int sourceChannels = 0;
+    stbi_uc* pixels = stbi_load(path.c_str(), &width, &height, &sourceChannels, 4);
+    if (!pixels) return nullptr;
+
+    RwRaster* raster = RwRasterCreate(width, height, 32, 0x504);
+    if (!raster) {
+        stbi_image_free(pixels);
+        return nullptr;
+    }
+
+    uint8_t* rasterPixels = RwRasterLock(raster, 0, 2);
+    if (!rasterPixels) {
+        stbi_image_free(pixels);
+        return nullptr;
+    }
+    std::memcpy(rasterPixels, pixels, static_cast<size_t>(width) * height * 4);
+    RwRasterUnlock(raster);
+    stbi_image_free(pixels);
+    return RwTextureCreate(raster);
+}
+
+RwTexture* LoadCustomPngTexture() {
+    const char* roots[] = { aml->GetDataPath(), aml->GetConfigPath() };
+    const char* names[] = { "KissSlowMo.png", "KissSlowMo.PNG" };
+    for (const char* root : roots) {
+        for (const char* name : names) {
+            std::string path = JoinPath(root, name);
+            if (RwTexture* texture = LoadPngAtPath(path)) {
+                logger->Info("Loaded custom HUD texture from '%s'.", path.c_str());
+                return texture;
+            }
+            if (root && root[0]) {
+                path = JoinPath(root, "../mods/");
+                path += name;
+                if (RwTexture* texture = LoadPngAtPath(path)) {
+                    logger->Info("Loaded custom HUD texture from '%s'.", path.c_str());
+                    return texture;
+                }
+            }
+        }
+    }
+    for (const char* name : names) {
+        std::string path = JoinPath("../mods", name);
+        if (RwTexture* texture = LoadPngAtPath(path)) {
+            logger->Info("Loaded custom HUD texture from '%s'.", path.c_str());
+            return texture;
+        }
+    }
+    logger->Info("No custom KissSlowMo.png found; using the built-in HUD texture.");
+    return nullptr;
+}
 
 inline bool IsGameplayActive() {
     if (pbUserPause && *pbUserPause) return false;
@@ -78,6 +159,12 @@ inline void DrawKissButton() {
     }
 }
 
+inline void DrawKissButtonOnce() {
+    if (g_bDrawnThisFrame) return;
+    g_bDrawnThisFrame = true;
+    DrawKissButton();
+}
+
 DECL_HOOK(RwTexture*, TexDB_GetTexture, void* self, const char* name) {
     RwTexture* tex = TexDB_GetTexture(self, name);
     if (tex && name && !g_KissSprite.m_pTexture) {
@@ -91,6 +178,7 @@ DECL_HOOK(RwTexture*, TexDB_GetTexture, void* self, const char* name) {
 
 DECL_HOOKv(TouchInterface_Update, void* self) {
     TouchInterface_Update(self);
+    g_bDrawnThisFrame = false;
     if (!pfTimeScale) return;
     if (IsGameplayActive()) *pfTimeScale = g_bSlowMo ? kSlowMoScale : 1.0f;
     else if (g_bSlowMo) *pfTimeScale = 1.0f;
@@ -98,12 +186,17 @@ DECL_HOOKv(TouchInterface_Update, void* self) {
 
 DECL_HOOKv(TouchInterface_DrawAllBool, void* self, bool bDrawAll) {
     TouchInterface_DrawAllBool(self, bDrawAll);
-    DrawKissButton();
+    DrawKissButtonOnce();
 }
 
 DECL_HOOKv(TouchInterface_DrawAllVoid, void* self) {
     TouchInterface_DrawAllVoid(self);
-    DrawKissButton();
+    DrawKissButtonOnce();
+}
+
+DECL_HOOKv(Hud_Draw, void* self) {
+    Hud_Draw(self);
+    DrawKissButtonOnce();
 }
 
 DECL_HOOKv(AND_TouchEvent, int action, int fingerId, int x, int y) {
@@ -135,31 +228,52 @@ ON_MOD_PRELOAD() { logger->SetTag("KissSlowMo"); }
 ON_MOD_LOAD() {
     void* hGTASA = aml->GetLibHandle("libGTASA.so");
     if (!hGTASA) { logger->Error("libGTASA.so handle not found!"); return; }
-    pfTimeScale          = reinterpret_cast<float*>(aml->GetSym(hGTASA, "_ZN6CTimer12ms_fTimeScaleE"));
-    pbUserPause          = reinterpret_cast<bool*>(aml->GetSym(hGTASA, "_ZN6CTimer11m_UserPauseE"));
-    pbCodePause          = reinterpret_cast<bool*>(aml->GetSym(hGTASA, "_ZN6CTimer11m_CodePauseE"));
-    FindPlayerPed        = reinterpret_cast<void*(*)(int)>(aml->GetSym(hGTASA, "_Z13FindPlayerPedi"));
-    OS_ScreenGetWidth    = reinterpret_cast<int(*)()>(aml->GetSym(hGTASA, "_Z17OS_ScreenGetWidthv"));
-    OS_ScreenGetHeight   = reinterpret_cast<int(*)()>(aml->GetSym(hGTASA, "_Z18OS_ScreenGetHeightv"));
-    RwTextureRead        = reinterpret_cast<RwTexture*(*)(const char*, const char*)>(aml->GetSym(hGTASA, "_Z13RwTextureReadPKcS0_"));
-    CSprite2d_Draw       = reinterpret_cast<void(*)(CSprite2d*, const CRect&, const CRGBA&)>(aml->GetSym(hGTASA, "_ZN9CSprite2d4DrawERK5CRectRK5CRGBA"));
-    CSprite2d_DrawFloats = reinterpret_cast<void(*)(CSprite2d*, float, float, float, float, const CRGBA&)>(aml->GetSym(hGTASA, "_ZN9CSprite2d4DrawEffffRK5CRGBA"));
-    CSprite2d_DrawRect   = reinterpret_cast<void(*)(const CRect&, const CRGBA&)>(aml->GetSym(hGTASA, "_ZN9CSprite2d8DrawRectERK5CRectRK5CRGBA"));
+    uintptr_t symTimeScale      = aml->GetSym(hGTASA, "_ZN6CTimer12ms_fTimeScaleE");
+    uintptr_t symUserPause      = aml->GetSym(hGTASA, "_ZN6CTimer11m_UserPauseE");
+    uintptr_t symCodePause      = aml->GetSym(hGTASA, "_ZN6CTimer11m_CodePauseE");
+    uintptr_t symFindPlayerPed  = aml->GetSym(hGTASA, "_Z13FindPlayerPedi");
+    uintptr_t symScreenWidth    = aml->GetSym(hGTASA, "_Z17OS_ScreenGetWidthv");
+    uintptr_t symScreenHeight   = aml->GetSym(hGTASA, "_Z18OS_ScreenGetHeightv");
+    uintptr_t symTextureRead    = aml->GetSym(hGTASA, "_Z13RwTextureReadPKcS0_");
+    uintptr_t symSpriteDraw     = aml->GetSym(hGTASA, "_ZN9CSprite2d4DrawERK5CRectRK5CRGBA");
+    uintptr_t symSpriteDrawFlt  = aml->GetSym(hGTASA, "_ZN9CSprite2d4DrawEffffRK5CRGBA");
+    uintptr_t symSpriteDrawRect = aml->GetSym(hGTASA, "_ZN9CSprite2d8DrawRectERK5CRectRK5CRGBA");
+    pfTimeScale          = reinterpret_cast<float*>(symTimeScale);
+    pbUserPause          = reinterpret_cast<bool*>(symUserPause);
+    pbCodePause          = reinterpret_cast<bool*>(symCodePause);
+    FindPlayerPed        = reinterpret_cast<void*(*)(int)>(symFindPlayerPed);
+    OS_ScreenGetWidth    = reinterpret_cast<int(*)()>(symScreenWidth);
+    OS_ScreenGetHeight   = reinterpret_cast<int(*)()>(symScreenHeight);
+    RwTextureRead        = reinterpret_cast<RwTexture*(*)(const char*, const char*)>(symTextureRead);
+    CSprite2d_Draw       = reinterpret_cast<void(*)(CSprite2d*, const CRect&, const CRGBA&)>(symSpriteDraw);
+    CSprite2d_DrawFloats = reinterpret_cast<void(*)(CSprite2d*, float, float, float, float, const CRGBA&)>(symSpriteDrawFlt);
+    CSprite2d_DrawRect   = reinterpret_cast<void(*)(const CRect&, const CRGBA&)>(symSpriteDrawRect);
+    uintptr_t symRasterCreate  = aml->GetSym(hGTASA, "_Z14RwRasterCreateiiii");
+    uintptr_t symRasterLock    = aml->GetSym(hGTASA, "_Z12RwRasterLockP8RwRasterhi");
+    uintptr_t symRasterUnlock  = aml->GetSym(hGTASA, "_Z14RwRasterUnlockP8RwRaster");
+    uintptr_t symTextureCreate = aml->GetSym(hGTASA, "_Z15RwTextureCreateP8RwRaster");
+    RwRasterCreate  = reinterpret_cast<RwRasterCreateFn>(symRasterCreate);
+    RwRasterLock    = reinterpret_cast<RwRasterLockFn>(symRasterLock);
+    RwRasterUnlock  = reinterpret_cast<RwRasterUnlockFn>(symRasterUnlock);
+    RwTextureCreate = reinterpret_cast<RwTextureCreateFn>(symTextureCreate);
 
     uintptr_t symTexGet      = aml->GetSym(hGTASA, "_ZN22TextureDatabaseRuntime10GetTextureEPKc");
     uintptr_t symUpdate      = aml->GetSym(hGTASA, "_ZN15CTouchInterface6UpdateEv");
     uintptr_t symDrawAllBool = aml->GetSym(hGTASA, "_ZN15CTouchInterface7DrawAllEb");
     uintptr_t symDrawAllVoid = aml->GetSym(hGTASA, "_ZN15CTouchInterface7DrawAllEv");
     uintptr_t symTouch       = aml->GetSym(hGTASA, "_Z14AND_TouchEventiiii");
+    uintptr_t symHudDraw     = aml->GetSym(hGTASA, "_ZN4CHud4DrawEv");
 
-    if (!pfTimeScale || !symUpdate || (!symDrawAllBool && !symDrawAllVoid) || !symTouch) {
+    if (!pfTimeScale || !symUpdate || (!symDrawAllBool && !symDrawAllVoid) || !symTouch || !symHudDraw) {
         logger->Error("Missing critical v2.10 symbols!");
         return;
     }
+    g_KissSprite.m_pTexture = LoadCustomPngTexture();
     if (symTexGet) HOOK(TexDB_GetTexture, symTexGet);
     HOOK(TouchInterface_Update, symUpdate);
     if (symDrawAllBool) HOOK(TouchInterface_DrawAllBool, symDrawAllBool);
     else HOOK(TouchInterface_DrawAllVoid, symDrawAllVoid);
+    HOOK(Hud_Draw, symHudDraw);
     HOOK(AND_TouchEvent, symTouch);
     logger->Info("KissSlowMo v1.0 (arm64-v8a) initialized successfully!");
 }

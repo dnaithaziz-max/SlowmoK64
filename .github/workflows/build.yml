@@ -16,6 +16,7 @@ jobs:
           git clone --depth 1 https://github.com/RusJJ/AndroidModLoader.git aml_sdk
           mkdir -p jni/mod
           cp -r aml_sdk/mod/* jni/mod/
+          curl -fsSL https://raw.githubusercontent.com/nothings/stb/master/stb_image.h -o jni/stb_image.h
 
       - name: Setup Android NDK
         id: setup-ndk
