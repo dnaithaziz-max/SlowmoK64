@@ -3,6 +3,7 @@
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
 #include <cmath>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -47,6 +48,62 @@ bool       g_bFallbackTried  = false;
 bool       g_bSlowMo         = false;
 bool       g_bDrawnThisFrame = false;
 int        g_nButtonFingerId = -1;
+FILE*      g_DebugLog = nullptr;
+
+inline std::string JoinPath(const char* directory, const char* filename);
+
+void DebugLog(const char* format, ...) {
+    char message[1024];
+    va_list args;
+    va_start(args, format);
+    std::vsnprintf(message, sizeof(message), format, args);
+    va_end(args);
+
+    if (g_DebugLog) {
+        std::fprintf(g_DebugLog, "%s\n", message);
+        std::fflush(g_DebugLog);
+    } else if (logger) {
+        logger->Info("%s", message);
+    }
+}
+
+void OpenDebugLog() {
+    constexpr const char* kExternalLogPath =
+        "/storage/emulated/0/Android/data/com.rockstargames.gtasa_unprotected/data/KissSlowMo.log";
+    g_DebugLog = std::fopen(kExternalLogPath, "a");
+    if (g_DebugLog) {
+        DebugLog("KissSlowMo startup; logging to %s", kExternalLogPath);
+        return;
+    }
+
+    const char* dataPath = aml ? aml->GetDataPath() : nullptr;
+    if (dataPath && dataPath[0]) {
+        std::string fallbackPath = JoinPath(dataPath, "KissSlowMo.log");
+        g_DebugLog = std::fopen(fallbackPath.c_str(), "a");
+        if (g_DebugLog) {
+            DebugLog("KissSlowMo startup; external path unavailable, logging to %s",
+                     fallbackPath.c_str());
+            return;
+        }
+    }
+    DebugLog("KissSlowMo startup; unable to open external or AML data log path");
+}
+
+void LogResolvedSymbol(const char* name, uintptr_t address) {
+    DebugLog("symbol %-20s = %p", name, reinterpret_cast<void*>(address));
+}
+
+bool InstallHook(uintptr_t address, void* hookFunction, void** originalFunction,
+                 const char* name) {
+    if (!address) {
+        DebugLog("hook   %-20s skipped: symbol missing", name);
+        return false;
+    }
+    bool installed = aml->Hook(reinterpret_cast<void*>(address), hookFunction, originalFunction);
+    DebugLog("hook   %-20s at %p: %s", name, reinterpret_cast<void*>(address),
+             installed ? "installed" : "FAILED");
+    return installed;
+}
 
 inline std::string JoinPath(const char* directory, const char* filename) {
     if (!directory || !directory[0]) return filename;
@@ -146,15 +203,24 @@ inline void DrawKissButton() {
         g_KissSprite.m_pTexture = RwTextureRead("kiss", nullptr);
         if (!g_KissSprite.m_pTexture)
             g_KissSprite.m_pTexture = RwTextureRead("hud_kiss", nullptr);
+        DebugLog("built-in HUD texture fallback: %s",
+                 g_KissSprite.m_pTexture ? "loaded" : "unavailable");
     }
     float cx, cy, r;
     GetButtonScreenBounds(cx, cy, r);
     CRect rect { cx - r, cy + r, cx + r, cy - r };
     CRGBA color = g_bSlowMo ? CRGBA { 90, 225, 255, 250 } : CRGBA { 255, 255, 255, 225 };
     if (g_KissSprite.m_pTexture) {
-        if (CSprite2d_Draw) CSprite2d_Draw(&g_KissSprite, rect, color);
-        else if (CSprite2d_DrawFloats) CSprite2d_DrawFloats(&g_KissSprite, rect.left, rect.bottom, rect.right, rect.top, color);
-    } else if (CSprite2d_DrawRect) {
+        if (CSprite2d_Draw) {
+            CSprite2d_Draw(&g_KissSprite, rect, color);
+            return;
+        }
+        if (CSprite2d_DrawFloats) {
+            CSprite2d_DrawFloats(&g_KissSprite, rect.left, rect.bottom, rect.right, rect.top, color);
+            return;
+        }
+    }
+    if (CSprite2d_DrawRect) {
         CSprite2d_DrawRect(rect, color);
     }
 }
@@ -180,8 +246,7 @@ DECL_HOOKv(TouchInterface_Update, void* self) {
     TouchInterface_Update(self);
     g_bDrawnThisFrame = false;
     if (!pfTimeScale) return;
-    if (IsGameplayActive()) *pfTimeScale = g_bSlowMo ? kSlowMoScale : 1.0f;
-    else if (g_bSlowMo) *pfTimeScale = 1.0f;
+    *pfTimeScale = g_bSlowMo && IsGameplayActive() ? kSlowMoScale : 1.0f;
 }
 
 DECL_HOOKv(TouchInterface_DrawAllBool, void* self, bool bDrawAll) {
@@ -226,8 +291,15 @@ DECL_HOOKv(AND_TouchEvent, int action, int fingerId, int x, int y) {
 ON_MOD_PRELOAD() { logger->SetTag("KissSlowMo"); }
 
 ON_MOD_LOAD() {
+    OpenDebugLog();
+    DebugLog("mod loaded; package-specific NEEDGAME gating is disabled");
     void* hGTASA = aml->GetLibHandle("libGTASA.so");
-    if (!hGTASA) { logger->Error("libGTASA.so handle not found!"); return; }
+    DebugLog("library libGTASA.so handle = %p", hGTASA);
+    if (!hGTASA) {
+        DebugLog("ERROR: libGTASA.so handle not found");
+        logger->Error("libGTASA.so handle not found!");
+        return;
+    }
     uintptr_t symTimeScale      = aml->GetSym(hGTASA, "_ZN6CTimer12ms_fTimeScaleE");
     uintptr_t symUserPause      = aml->GetSym(hGTASA, "_ZN6CTimer11m_UserPauseE");
     uintptr_t symCodePause      = aml->GetSym(hGTASA, "_ZN6CTimer11m_CodePauseE");
@@ -238,6 +310,16 @@ ON_MOD_LOAD() {
     uintptr_t symSpriteDraw     = aml->GetSym(hGTASA, "_ZN9CSprite2d4DrawERK5CRectRK5CRGBA");
     uintptr_t symSpriteDrawFlt  = aml->GetSym(hGTASA, "_ZN9CSprite2d4DrawEffffRK5CRGBA");
     uintptr_t symSpriteDrawRect = aml->GetSym(hGTASA, "_ZN9CSprite2d8DrawRectERK5CRectRK5CRGBA");
+    LogResolvedSymbol("CTimer::ms_fTimeScale", symTimeScale);
+    LogResolvedSymbol("CTimer::m_UserPause", symUserPause);
+    LogResolvedSymbol("CTimer::m_CodePause", symCodePause);
+    LogResolvedSymbol("FindPlayerPed", symFindPlayerPed);
+    LogResolvedSymbol("OS_ScreenGetWidth", symScreenWidth);
+    LogResolvedSymbol("OS_ScreenGetHeight", symScreenHeight);
+    LogResolvedSymbol("RwTextureRead", symTextureRead);
+    LogResolvedSymbol("CSprite2d::Draw", symSpriteDraw);
+    LogResolvedSymbol("CSprite2d::DrawFloats", symSpriteDrawFlt);
+    LogResolvedSymbol("CSprite2d::DrawRect", symSpriteDrawRect);
     pfTimeScale          = reinterpret_cast<float*>(symTimeScale);
     pbUserPause          = reinterpret_cast<bool*>(symUserPause);
     pbCodePause          = reinterpret_cast<bool*>(symCodePause);
@@ -252,6 +334,10 @@ ON_MOD_LOAD() {
     uintptr_t symRasterLock    = aml->GetSym(hGTASA, "_Z12RwRasterLockP8RwRasterhi");
     uintptr_t symRasterUnlock  = aml->GetSym(hGTASA, "_Z14RwRasterUnlockP8RwRaster");
     uintptr_t symTextureCreate = aml->GetSym(hGTASA, "_Z15RwTextureCreateP8RwRaster");
+    LogResolvedSymbol("RwRasterCreate", symRasterCreate);
+    LogResolvedSymbol("RwRasterLock", symRasterLock);
+    LogResolvedSymbol("RwRasterUnlock", symRasterUnlock);
+    LogResolvedSymbol("RwTextureCreate", symTextureCreate);
     RwRasterCreate  = reinterpret_cast<RwRasterCreateFn>(symRasterCreate);
     RwRasterLock    = reinterpret_cast<RwRasterLockFn>(symRasterLock);
     RwRasterUnlock  = reinterpret_cast<RwRasterUnlockFn>(symRasterUnlock);
@@ -263,17 +349,61 @@ ON_MOD_LOAD() {
     uintptr_t symDrawAllVoid = aml->GetSym(hGTASA, "_ZN15CTouchInterface7DrawAllEv");
     uintptr_t symTouch       = aml->GetSym(hGTASA, "_Z14AND_TouchEventiiii");
     uintptr_t symHudDraw     = aml->GetSym(hGTASA, "_ZN4CHud4DrawEv");
+    LogResolvedSymbol("TextureDatabaseRuntime::GetTexture", symTexGet);
+    LogResolvedSymbol("CTouchInterface::Update", symUpdate);
+    LogResolvedSymbol("CTouchInterface::DrawAll(bool)", symDrawAllBool);
+    LogResolvedSymbol("CTouchInterface::DrawAll()", symDrawAllVoid);
+    LogResolvedSymbol("AND_TouchEvent", symTouch);
+    LogResolvedSymbol("CHud::Draw", symHudDraw);
 
     if (!pfTimeScale || !symUpdate || (!symDrawAllBool && !symDrawAllVoid) || !symTouch || !symHudDraw) {
+        DebugLog("ERROR: one or more critical time, touch, or HUD symbols are missing");
         logger->Error("Missing critical v2.10 symbols!");
         return;
     }
     g_KissSprite.m_pTexture = LoadCustomPngTexture();
-    if (symTexGet) HOOK(TexDB_GetTexture, symTexGet);
-    HOOK(TouchInterface_Update, symUpdate);
-    if (symDrawAllBool) HOOK(TouchInterface_DrawAllBool, symDrawAllBool);
-    else HOOK(TouchInterface_DrawAllVoid, symDrawAllVoid);
-    HOOK(Hud_Draw, symHudDraw);
-    HOOK(AND_TouchEvent, symTouch);
+    if (!g_KissSprite.m_pTexture && RwTextureRead) {
+        g_bFallbackTried = true;
+        g_KissSprite.m_pTexture = RwTextureRead("kiss", nullptr);
+        if (!g_KissSprite.m_pTexture)
+            g_KissSprite.m_pTexture = RwTextureRead("hud_kiss", nullptr);
+        DebugLog("built-in RwTextureRead fallback: %s",
+                 g_KissSprite.m_pTexture ? "loaded" : "unavailable");
+    }
+
+    bool texGetHooked = symTexGet &&
+        InstallHook(symTexGet, reinterpret_cast<void*>(&HookOf_TexDB_GetTexture),
+                    reinterpret_cast<void**>(&TexDB_GetTexture), "TexDB_GetTexture");
+    if (!symTexGet) DebugLog("hook   TexDB_GetTexture skipped: symbol missing");
+    bool updateHooked =
+        InstallHook(symUpdate, reinterpret_cast<void*>(&HookOf_TouchInterface_Update),
+                    reinterpret_cast<void**>(&TouchInterface_Update), "TouchInterface_Update");
+    bool drawAllHooked = false;
+    if (symDrawAllBool) {
+        drawAllHooked =
+            InstallHook(symDrawAllBool, reinterpret_cast<void*>(&HookOf_TouchInterface_DrawAllBool),
+                        reinterpret_cast<void**>(&TouchInterface_DrawAllBool), "TouchInterface_DrawAll(bool)");
+    } else if (symDrawAllVoid) {
+        drawAllHooked =
+            InstallHook(symDrawAllVoid, reinterpret_cast<void*>(&HookOf_TouchInterface_DrawAllVoid),
+                        reinterpret_cast<void**>(&TouchInterface_DrawAllVoid), "TouchInterface_DrawAll()");
+    }
+    bool hudHooked =
+        InstallHook(symHudDraw, reinterpret_cast<void*>(&HookOf_Hud_Draw),
+                    reinterpret_cast<void**>(&Hud_Draw), "CHud::Draw");
+    bool touchHooked =
+        InstallHook(symTouch, reinterpret_cast<void*>(&HookOf_AND_TouchEvent),
+                    reinterpret_cast<void**>(&AND_TouchEvent), "AND_TouchEvent");
+
+    DebugLog("hook summary: texture=%s update=%s drawAll=%s hud=%s touch=%s",
+             texGetHooked ? "yes" : "no", updateHooked ? "yes" : "no",
+             drawAllHooked ? "yes" : "no", hudHooked ? "yes" : "no",
+             touchHooked ? "yes" : "no");
+    if (!updateHooked || !drawAllHooked || !hudHooked || !touchHooked) {
+        DebugLog("ERROR: one or more required hooks failed");
+        logger->Error("One or more critical KissSlowMo hooks failed!");
+        return;
+    }
+    DebugLog("KissSlowMo initialized successfully for GTA SA Mobile v2.10 arm64-v8a");
     logger->Info("KissSlowMo v1.0 (arm64-v8a) initialized successfully!");
 }
