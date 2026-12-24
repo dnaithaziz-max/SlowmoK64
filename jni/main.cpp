@@ -146,11 +146,11 @@ ON_MOD_LOAD() {
     CSprite2d_DrawFloats = reinterpret_cast<void(*)(CSprite2d*, float, float, float, float, const CRGBA&)>(aml->GetSym(hGTASA, "_ZN9CSprite2d4DrawEffffRK5CRGBA"));
     CSprite2d_DrawRect   = reinterpret_cast<void(*)(const CRect&, const CRGBA&)>(aml->GetSym(hGTASA, "_ZN9CSprite2d8DrawRectERK5CRectRK5CRGBA"));
 
-    void* symTexGet      = aml->GetSym(hGTASA, "_ZN22TextureDatabaseRuntime10GetTextureEPKc");
-    void* symUpdate      = aml->GetSym(hGTASA, "_ZN15CTouchInterface6UpdateEv");
-    void* symDrawAllBool = aml->GetSym(hGTASA, "_ZN15CTouchInterface7DrawAllEb");
-    void* symDrawAllVoid = aml->GetSym(hGTASA, "_ZN15CTouchInterface7DrawAllEv");
-    void* symTouch       = aml->GetSym(hGTASA, "_Z14AND_TouchEventiiii");
+    uintptr_t symTexGet      = aml->GetSym(hGTASA, "_ZN22TextureDatabaseRuntime10GetTextureEPKc");
+    uintptr_t symUpdate      = aml->GetSym(hGTASA, "_ZN15CTouchInterface6UpdateEv");
+    uintptr_t symDrawAllBool = aml->GetSym(hGTASA, "_ZN15CTouchInterface7DrawAllEb");
+    uintptr_t symDrawAllVoid = aml->GetSym(hGTASA, "_ZN15CTouchInterface7DrawAllEv");
+    uintptr_t symTouch       = aml->GetSym(hGTASA, "_Z14AND_TouchEventiiii");
 
     if (!pfTimeScale || !symUpdate || (!symDrawAllBool && !symDrawAllVoid) || !symTouch) {
         logger->Error("Missing critical v2.10 symbols!");
