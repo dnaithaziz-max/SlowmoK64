@@ -17,8 +17,7 @@ jobs:
           REPO_OWNER="RusJJ"
           REPO_NAME="AndroidModLoader"
           git clone --depth 1 "https://${GIT_HOST}/${REPO_OWNER}/${REPO_NAME}.git" aml_sdk
-          mkdir -p jni/include/mod jni/mod
-          cp -r aml_sdk/include/mod/* jni/include/mod/
+          mkdir -p jni/mod
           cp -r aml_sdk/mod/* jni/mod/
 
       - name: Setup Android NDK
