@@ -2,13 +2,18 @@
 #include <mod/logger.h>
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
+#include <dlfcn.h>
+#include <atomic>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <pthread.h>
 #include <string>
 #include <strings.h>
+#include <unistd.h>
 
 MYMOD(net.custom.kissslowmo, KissSlowMo, 1.0, Custom)
 
@@ -49,6 +54,8 @@ bool       g_bSlowMo         = false;
 bool       g_bDrawnThisFrame = false;
 int        g_nButtonFingerId = -1;
 FILE*      g_DebugLog = nullptr;
+std::mutex g_DebugLogMutex;
+std::atomic<bool> g_bSetupAttempted { false };
 
 inline std::string JoinPath(const char* directory, const char* filename);
 
@@ -59,6 +66,7 @@ void DebugLog(const char* format, ...) {
     std::vsnprintf(message, sizeof(message), format, args);
     va_end(args);
 
+    std::lock_guard<std::mutex> lock(g_DebugLogMutex);
     if (g_DebugLog) {
         std::fprintf(g_DebugLog, "%s\n", message);
         std::fflush(g_DebugLog);
@@ -70,23 +78,28 @@ void DebugLog(const char* format, ...) {
 void OpenDebugLog() {
     constexpr const char* kExternalLogPath =
         "/storage/emulated/0/Android/data/com.rockstargames.gtasa_unprotected/data/KissSlowMo.log";
-    g_DebugLog = std::fopen(kExternalLogPath, "a");
-    if (g_DebugLog) {
-        DebugLog("KissSlowMo startup; logging to %s", kExternalLogPath);
-        return;
-    }
-
-    const char* dataPath = aml ? aml->GetDataPath() : nullptr;
-    if (dataPath && dataPath[0]) {
-        std::string fallbackPath = JoinPath(dataPath, "KissSlowMo.log");
-        g_DebugLog = std::fopen(fallbackPath.c_str(), "a");
+    std::string fallbackPath;
+    const char* openedPath = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_DebugLogMutex);
+        if (g_DebugLog) return;
+        g_DebugLog = std::fopen(kExternalLogPath, "a");
         if (g_DebugLog) {
-            DebugLog("KissSlowMo startup; external path unavailable, logging to %s",
-                     fallbackPath.c_str());
-            return;
+            openedPath = kExternalLogPath;
+        } else {
+            const char* dataPath = aml ? aml->GetDataPath() : nullptr;
+            if (dataPath && dataPath[0]) {
+                fallbackPath = JoinPath(dataPath, "KissSlowMo.log");
+                g_DebugLog = std::fopen(fallbackPath.c_str(), "a");
+                if (g_DebugLog) openedPath = fallbackPath.c_str();
+            }
         }
     }
-    DebugLog("KissSlowMo startup; unable to open external or AML data log path");
+    if (openedPath) {
+        DebugLog("KissSlowMo startup; logging to %s", openedPath);
+    } else {
+        DebugLog("KissSlowMo startup; unable to open external or AML data log path");
+    }
 }
 
 void LogResolvedSymbol(const char* name, uintptr_t address) {
@@ -290,16 +303,29 @@ DECL_HOOKv(AND_TouchEvent, int action, int fingerId, int x, int y) {
 
 ON_MOD_PRELOAD() { logger->SetTag("KissSlowMo"); }
 
-ON_MOD_LOAD() {
+void InitializeModHooks() {
+    if (g_bSetupAttempted.load()) {
+        DebugLog("mod hook setup already attempted; skipping duplicate entry");
+        return;
+    }
     OpenDebugLog();
-    DebugLog("mod loaded; package-specific NEEDGAME gating is disabled");
+    if (!aml) {
+        DebugLog("AML interface not available yet; waiting for another setup attempt");
+        return;
+    }
     void* hGTASA = aml->GetLibHandle("libGTASA.so");
     DebugLog("library libGTASA.so handle = %p", hGTASA);
     if (!hGTASA) {
-        DebugLog("ERROR: libGTASA.so handle not found");
-        logger->Error("libGTASA.so handle not found!");
+        DebugLog("libGTASA.so handle not available yet");
         return;
     }
+    bool expected = false;
+    if (!g_bSetupAttempted.compare_exchange_strong(expected, true)) {
+        DebugLog("another entry point already started mod hook setup");
+        return;
+    }
+
+    DebugLog("mod hook setup started; package-specific NEEDGAME gating is disabled");
     uintptr_t symTimeScale      = aml->GetSym(hGTASA, "_ZN6CTimer12ms_fTimeScaleE");
     uintptr_t symUserPause      = aml->GetSym(hGTASA, "_ZN6CTimer11m_UserPauseE");
     uintptr_t symCodePause      = aml->GetSym(hGTASA, "_ZN6CTimer11m_CodePauseE");
@@ -406,4 +432,39 @@ ON_MOD_LOAD() {
     }
     DebugLog("KissSlowMo initialized successfully for GTA SA Mobile v2.10 arm64-v8a");
     logger->Info("KissSlowMo v1.0 (arm64-v8a) initialized successfully!");
+}
+
+ON_MOD_LOAD() {
+    InitializeModHooks();
+}
+
+void* AmlFallbackThread(void*) {
+    OpenDebugLog();
+    DebugLog("constructor fallback thread started");
+    bool foundGameLibrary = false;
+    while (!g_bSetupAttempted.load()) {
+        void* gameLibrary = dlopen("libGTASA.so", RTLD_NOW | RTLD_NOLOAD);
+        if (gameLibrary) {
+            if (!foundGameLibrary) {
+                DebugLog("constructor fallback found libGTASA.so");
+                foundGameLibrary = true;
+            }
+            if (aml) InitializeModHooks();
+            dlclose(gameLibrary);
+        }
+        if (!g_bSetupAttempted.load()) sleep(1);
+    }
+    DebugLog("constructor fallback thread exiting");
+    return nullptr;
+}
+
+__attribute__((constructor)) static void StartAmlFallbackThread() {
+    pthread_t thread;
+    int result = pthread_create(&thread, nullptr, AmlFallbackThread, nullptr);
+    if (result != 0) {
+        DebugLog("failed to start constructor fallback thread: %d", result);
+        return;
+    }
+    result = pthread_detach(thread);
+    DebugLog("constructor fallback thread %s", result == 0 ? "detached" : "detach failed");
 }
